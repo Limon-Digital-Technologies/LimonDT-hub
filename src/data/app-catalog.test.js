@@ -68,7 +68,8 @@ test("includes Notes when Supabase has not published its catalog entry yet", asy
 
   assert.deepEqual(entries.map((app) => app.id), ["calculator", "notes"]);
   assert.equal(entries[1].repository, "Limon-Digital-Technologies/limonDT-notes");
-  assert.equal(entries[1].version, "1.0.1");
+  assert.equal(entries[1].assetName, "Limon.Notes_1.0.2_x64_en-US.msi");
+  assert.equal(entries[1].version, "1.0.2");
 });
 
 test("loads published catalog entries and reports Supabase errors", async () => {

@@ -1,6 +1,108 @@
 const maxInstallerBytes = 100 * 1024 * 1024;
 const msiHeader = [0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1];
 
+function isRateLimited(response) {
+  return response.status === 403 || response.status === 429;
+}
+
+function githubReleaseUrl(app, suffix) {
+  const [owner, repo] = app.repository.split("/");
+  return `https://github.com/${owner}/${repo}/releases/${suffix}`;
+}
+
+async function findLatestReleaseTagFromPage(app, fetchResource) {
+  const latestUrl = githubReleaseUrl(app, "latest");
+  const response = await fetchResource(latestUrl, {
+    headers: { Accept: "text/html" },
+    maxRedirections: 0,
+  });
+  const isRedirect = response.status >= 300 && response.status < 400;
+  const redirectLocation = isRedirect ? response.headers.get("location") : null;
+  if (!response.ok && !isRedirect) {
+    throw new Error(`Не удалось открыть страницу последнего релиза ${app.name}: HTTP ${response.status}.`);
+  }
+
+  let finalUrl;
+  try {
+    finalUrl = redirectLocation ? new URL(redirectLocation, latestUrl) : new URL(response.url);
+  } catch {
+    throw new Error(`Не удалось определить версию последнего релиза ${app.name}.`);
+  }
+
+  const [owner, repo] = app.repository.split("/");
+  const expectedPath = `/${owner}/${repo}/releases/tag/`;
+  if (finalUrl.protocol !== "https:" || finalUrl.hostname !== "github.com"
+    || !finalUrl.pathname.startsWith(expectedPath)) {
+    throw new Error(`GitHub не перенаправил на стабильный релиз ${app.name}.`);
+  }
+
+  const encodedTag = finalUrl.pathname.slice(expectedPath.length);
+  let tag;
+  try {
+    tag = decodeURIComponent(encodedTag);
+  } catch {
+    throw new Error(`GitHub вернул некорректную версию релиза ${app.name}.`);
+  }
+  if (!tag || tag.includes("/")) {
+    throw new Error(`GitHub вернул некорректную версию релиза ${app.name}.`);
+  }
+  return tag;
+}
+
+async function findReleaseInstallerFromPage(app, tag, fetchResource) {
+  const response = await fetchResource(
+    githubReleaseUrl(app, `expanded_assets/${encodeURIComponent(tag)}`),
+    { headers: { Accept: "text/html" } },
+  );
+  if (!response.ok) {
+    throw new Error(`Не удалось получить SHA-256 установщика ${app.name}: HTTP ${response.status}.`);
+  }
+
+  const html = await response.text();
+  const [owner, repo] = app.repository.split("/");
+  const downloadPrefix = `/${owner}/${repo}/releases/download/${encodeURIComponent(tag)}/`;
+  const msiNames = new Set();
+  for (const element of html.match(/<a\b[^>]*>/gi) || []) {
+    const href = element.match(/\bhref="([^"]+)"/i)?.[1];
+    if (!href) continue;
+
+    let assetUrl;
+    try {
+      assetUrl = new URL(href, "https://github.com");
+    } catch {
+      continue;
+    }
+    if (assetUrl.origin !== "https://github.com" || !assetUrl.pathname.startsWith(downloadPrefix)) continue;
+
+    const encodedName = assetUrl.pathname.slice(downloadPrefix.length);
+    if (!encodedName || encodedName.includes("/")) continue;
+    let assetName;
+    try {
+      assetName = decodeURIComponent(encodedName);
+    } catch {
+      continue;
+    }
+    if (/^[A-Za-z0-9._-]+\.msi$/i.test(assetName)) msiNames.add(assetName);
+  }
+
+  const assetName = msiNames.has(app.assetName)
+    ? app.assetName
+    : msiNames.size === 1 ? msiNames.values().next().value : null;
+  if (!assetName) {
+    throw new Error(`В релизе ${tag} не удалось однозначно определить установщик MSI для ${app.name}.`);
+  }
+
+  const assetElements = html.match(/<clipboard-copy\b[^>]*>/gi) || [];
+  for (const element of assetElements) {
+    const digestAssetName = element.match(/\baria-label="Copy to clipboard digest for ([^"]+)"/i)?.[1];
+    if (digestAssetName !== assetName) continue;
+
+    const digest = element.match(/\bvalue="sha256:([a-f\d]{64})"/i)?.[1];
+    if (digest) return { assetName, digest: `sha256:${digest.toLowerCase()}` };
+  }
+  throw new Error(`В релизе ${tag} отсутствует SHA-256 установщика ${app.name}.`);
+}
+
 function assertReleaseAssetUrl(url, repository) {
   let parsedUrl;
   try {
@@ -28,13 +130,23 @@ async function findReleaseAssets(app, fetchResource) {
     },
   });
   if (!response.ok) {
+    if (isRateLimited(response)) {
+      const tag = await findLatestReleaseTagFromPage(app, fetchResource);
+      const installer = await findReleaseInstallerFromPage(app, tag, fetchResource);
+      return {
+        tag,
+        installerUrl: assertReleaseAssetUrl(
+          githubReleaseUrl(app, `download/${encodeURIComponent(tag)}/${encodeURIComponent(installer.assetName)}`),
+          app.repository,
+        ),
+        installerDigest: installer.digest,
+        checksumUrl: null,
+      };
+    }
     if (response.status === 404) {
       throw new Error("В репозитории пока нет опубликованного стабильного релиза.");
     }
 
-    if (response.status === 403 || response.status === 429) {
-      throw new Error("GitHub временно ограничил запросы. Попробуйте скачать приложение позже.");
-    }
     throw new Error(`Не удалось получить релиз GitHub: HTTP ${response.status}.`);
   }
 
@@ -53,23 +165,33 @@ async function findReleaseAssets(app, fetchResource) {
     throw new Error("GitHub вернул некорректный или нестабильный релиз.");
   }
 
+  const uploadedAssets = release.assets.filter((entry) => (
+    entry?.state === "uploaded" && typeof entry.browser_download_url === "string"
+  ));
   const findAsset = (name) => {
-    const asset = release.assets.find((entry) => (
+    const asset = uploadedAssets.find((entry) => (
       entry?.name === name && entry.state === "uploaded" && typeof entry.browser_download_url === "string"
     ));
-    if (!asset) throw new Error(`В релизе ${release.tag_name} не найден файл ${name}.`);
-    return {
-      url: assertReleaseAssetUrl(asset.browser_download_url, app.repository),
-      digest: asset.digest,
-    };
+    return asset || null;
   };
-  const installer = findAsset(app.assetName);
+  const configuredInstaller = findAsset(app.assetName);
+  const installers = configuredInstaller
+    ? [configuredInstaller]
+    : uploadedAssets.filter((entry) => typeof entry.name === "string" && /\.msi$/i.test(entry.name));
+  if (installers.length !== 1) {
+    throw new Error(`В релизе ${release.tag_name} не удалось однозначно определить установщик MSI для ${app.name}.`);
+  }
+  const installerAsset = installers[0];
+  const installerUrl = assertReleaseAssetUrl(installerAsset.browser_download_url, app.repository);
+  const checksumAsset = app.checksumName ? findAsset(app.checksumName) : null;
 
   return {
     tag: release.tag_name,
-    installerUrl: installer.url,
-    installerDigest: installer.digest,
-    checksumUrl: app.checksumName ? findAsset(app.checksumName).url : null,
+    installerUrl,
+    installerDigest: installerAsset.digest,
+    checksumUrl: checksumAsset
+      ? assertReleaseAssetUrl(checksumAsset.browser_download_url, app.repository)
+      : null,
   };
 }
 
@@ -83,6 +205,9 @@ export async function resolveLatestReleaseTag(app, fetchResource) {
     },
   });
   if (!response.ok) {
+    if (isRateLimited(response)) {
+      return (await findLatestReleaseTagFromPage(app, fetchResource)).replace(/^v/i, "");
+    }
     throw new Error(`Не удалось проверить последнюю версию ${app.name}: HTTP ${response.status}.`);
   }
   const release = await response.json();

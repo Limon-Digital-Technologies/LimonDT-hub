@@ -12,11 +12,16 @@ const installerBytes = Uint8Array.from([
   0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1, 1, 2, 3,
 ]);
 
-function response(body, { status = 200, contentLength } = {}) {
+function response(body, { status = 200, contentLength, url = "", location = "" } = {}) {
   return {
     ok: status >= 200 && status < 300,
     status,
-    headers: { get: (name) => name === "content-length" ? contentLength ?? null : null },
+    url,
+    headers: {
+      get: (name) => name.toLowerCase() === "content-length"
+        ? contentLength ?? null
+        : name.toLowerCase() === "location" ? location || null : null,
+    },
     async json() { return body; },
     async text() { return body; },
     async arrayBuffer() {
@@ -41,6 +46,99 @@ test("reports latest-version lookup failures rather than silently using the cata
   await assert.rejects(
     resolveLatestReleaseTag({ ...app, name: "Calculator", version: "1.0.1" }, fetchResource),
     /HTTP 503/,
+  );
+});
+
+test("resolves the latest stable version from the release page when GitHub API is rate-limited", async () => {
+  let pageRequestOptions;
+  const fetchResource = async (url, options) => {
+    if (url.includes("api.github.com")) return response({}, { status: 403 });
+    pageRequestOptions = options;
+    return response(null, {
+      status: 302,
+      location: "/Limon-Digital-Technologies/LimonDT-Calculator/releases/tag/v1.2.0",
+    });
+  };
+
+  assert.equal(await resolveLatestReleaseTag({ ...app, name: "Calculator" }, fetchResource), "1.2.0");
+  assert.equal(pageRequestOptions.maxRedirections, 0);
+});
+
+test("downloads and verifies Calculator from the public release page when GitHub API is rate-limited", async () => {
+  const checksum = await crypto.subtle.digest("SHA-256", installerBytes);
+  const hash = [...new Uint8Array(checksum)].map((byte) => byte.toString(16).padStart(2, "0")).join("");
+  const requests = [];
+  const fetchResource = async (url) => {
+    requests.push(url);
+    if (url.includes("api.github.com")) return response({}, { status: 429 });
+    if (url.endsWith("/releases/latest")) {
+      return response(null, {
+        status: 302,
+        location: "/Limon-Digital-Technologies/LimonDT-Calculator/releases/tag/v1.2.0",
+      });
+    }
+    if (url.endsWith("/releases/expanded_assets/v1.2.0")) {
+      return response(`<a href="/Limon-Digital-Technologies/LimonDT-Calculator/releases/download/v1.2.0/${app.assetName}">MSI</a><clipboard-copy aria-label="Copy to clipboard digest for ${app.assetName}" value="sha256:${hash}"></clipboard-copy>`);
+    }
+    if (url.endsWith(app.assetName)) return response(installerBytes);
+    throw new Error(`Unexpected request: ${url}`);
+  };
+
+  const result = await downloadVerifiedMsi(app, fetchResource);
+
+  assert.equal(result.releaseTag, "v1.2.0");
+  assert.deepEqual(result.installerBytes, installerBytes);
+  assert.ok(requests.some((url) => url.endsWith(`/releases/download/v1.2.0/${app.assetName}`)));
+  assert.ok(requests.some((url) => url.endsWith("/releases/expanded_assets/v1.2.0")));
+});
+
+test("downloads and verifies Notes without a checksum asset when GitHub API is rate-limited", async () => {
+  const checksum = await crypto.subtle.digest("SHA-256", installerBytes);
+  const hash = [...new Uint8Array(checksum)].map((byte) => byte.toString(16).padStart(2, "0")).join("");
+  const notes = {
+    ...app,
+    id: "notes",
+    name: "Limon Notes",
+    repository: "Limon-Digital-Technologies/limonDT-notes",
+    assetName: "Limon.Notes_1.0.1_x64_en-US.msi",
+    checksumName: null,
+  };
+  const releaseAssetName = "Limon.Notes_1.0.2_x64_en-US.msi";
+  const requests = [];
+  const fetchResource = async (url) => {
+    requests.push(url);
+    if (url.includes("api.github.com")) return response({}, { status: 403 });
+    if (url.endsWith("/releases/latest")) {
+      return response(null, {
+        status: 302,
+        location: "/Limon-Digital-Technologies/limonDT-notes/releases/tag/v1.0.2",
+      });
+    }
+    if (url.endsWith("/releases/expanded_assets/v1.0.2")) {
+      return response(`<a href="/Limon-Digital-Technologies/limonDT-notes/releases/download/v1.0.2/${releaseAssetName}">MSI</a><clipboard-copy aria-label="Copy to clipboard digest for ${releaseAssetName}" value="sha256:${hash}"></clipboard-copy>`);
+    }
+    if (url.endsWith(releaseAssetName)) return response(installerBytes);
+    throw new Error(`Unexpected request: ${url}`);
+  };
+
+  const result = await downloadVerifiedMsi(notes, fetchResource);
+
+  assert.equal(result.releaseTag, "v1.0.2");
+  assert.deepEqual(result.installerBytes, installerBytes);
+  assert.ok(requests.some((url) => url.endsWith(`/releases/download/v1.0.2/${releaseAssetName}`)));
+  assert.ok(requests.some((url) => url.endsWith("/releases/expanded_assets/v1.0.2")));
+});
+
+test("rejects a latest-release redirect outside the configured repository", async () => {
+  const fetchResource = async (url) => (
+    url.includes("api.github.com")
+      ? response({}, { status: 403 })
+      : response(null, { status: 302, location: "https://example.com/releases/tag/v1.2.0" })
+  );
+
+  await assert.rejects(
+    downloadVerifiedMsi(app, fetchResource),
+    /не перенаправил на стабильный релиз/,
   );
 });
 
@@ -85,6 +183,52 @@ test("downloads the selected MSI and checksum from the latest stable release", a
   assert.match(requests[0].url, /api\.github\.com\/repos\/Limon-Digital-Technologies\/LimonDT-Calculator\/releases\/latest$/);
   assert.equal(requests[0].options.headers.Accept, "application/vnd.github+json");
   assert.equal(requests.length, 3);
+});
+
+test("downloads the current Notes MSI when the catalog contains a versioned stale filename", async () => {
+  const checksum = await crypto.subtle.digest("SHA-256", installerBytes);
+  const hash = [...new Uint8Array(checksum)].map((byte) => byte.toString(16).padStart(2, "0")).join("");
+  const notes = {
+    ...app,
+    id: "notes",
+    name: "Limon Notes",
+    repository: "Limon-Digital-Technologies/limonDT-notes",
+    assetName: "Limon.Notes_1.0.1_x64_en-US.msi",
+    checksumName: null,
+  };
+  const releaseAssetName = "Limon.Notes_1.0.2_x64_en-US.msi";
+  const requests = [];
+  const fetchResource = async (url) => {
+    requests.push(url);
+    if (url.includes("api.github.com")) {
+      return response({
+        tag_name: "v1.0.2",
+        draft: false,
+        prerelease: false,
+        assets: [
+          {
+            name: releaseAssetName,
+            state: "uploaded",
+            browser_download_url: `https://github.com/Limon-Digital-Technologies/limonDT-notes/releases/download/v1.0.2/${releaseAssetName}`,
+            digest: `sha256:${hash}`,
+          },
+          {
+            name: "Limon.Notes_1.0.2_x64-setup.exe",
+            state: "uploaded",
+            browser_download_url: "https://github.com/Limon-Digital-Technologies/limonDT-notes/releases/download/v1.0.2/Limon.Notes_1.0.2_x64-setup.exe",
+          },
+        ],
+      });
+    }
+    if (url.endsWith(releaseAssetName)) return response(installerBytes);
+    throw new Error(`Unexpected request: ${url}`);
+  };
+
+  const result = await downloadVerifiedMsi(notes, fetchResource);
+
+  assert.equal(result.releaseTag, "v1.0.2");
+  assert.deepEqual(result.installerBytes, installerBytes);
+  assert.ok(requests.some((url) => url.endsWith(`/releases/download/v1.0.2/${releaseAssetName}`)));
 });
 
 test("verifies an MSI against the GitHub release digest when no checksum asset is configured", async () => {

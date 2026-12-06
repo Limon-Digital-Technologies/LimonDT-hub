@@ -9,9 +9,9 @@ const builtInCatalogRows = [
     icon_text: "LN",
     color: "purple",
     repository: "Limon-Digital-Technologies/limonDT-notes",
-    asset_name: "Limon.Notes_1.0.1_x64_en-US.msi",
+    asset_name: "Limon.Notes_1.0.2_x64_en-US.msi",
     checksum_name: null,
-    version: "1.0.1",
+    version: "1.0.2",
     sort_order: 20,
   },
 ];

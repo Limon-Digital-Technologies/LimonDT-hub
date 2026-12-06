@@ -39,11 +39,19 @@ jobs:
           tagName: hub-v__VERSION__
           releaseName: Limon Hub v__VERSION__
           releaseBody: |
-            ## Install Limon Hub on Windows
+            ## Limon Hub for Windows
 
-            [Download Limon-Hub-windows-x64.msi](https://github.com/Limon-Digital-Technologies/LimonDT-hub/releases/latest/download/Limon-Hub-windows-x64.msi), open the downloaded file, and follow the Windows Installer prompts.
+            Limon Hub is a desktop app for discovering and managing apps from the Limon ecosystem.
 
-            The Hub is separate from the apps in its catalog. Install only the apps you choose from inside the Hub.
+            ### Install
+
+            Download `Limon-Hub-windows-x64.msi` from **Assets**, open it, and follow the Windows Installer prompts. Launch Limon Hub from the Start menu when installation is complete.
+
+            ### Apps and data
+
+            Browse the catalog and install only the apps you want. Hub downloads each app's current Windows installer and verifies its SHA-256 checksum before installation. Catalog apps are separate downloads and are not bundled with Hub.
+
+            App data stays on your device. You can choose a drive for shared Limon ecosystem storage in Hub settings.
           releaseDraft: false
           prerelease: false
           generateReleaseNotes: true

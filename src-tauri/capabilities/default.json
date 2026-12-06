@@ -16,6 +16,15 @@
       "identifier": "http:default",
       "allow": [
         {
+          "url": "https://github.com/Limon-Digital-Technologies/**/releases/latest"
+        },
+        {
+          "url": "https://github.com/Limon-Digital-Technologies/**/releases/tag/**"
+        },
+        {
+          "url": "https://github.com/Limon-Digital-Technologies/**/releases/expanded_assets/**"
+        },
+        {
           "url": "https://api.github.com/repos/Limon-Digital-Technologies/**/releases/latest"
         },
         {
